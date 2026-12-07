@@ -1,0 +1,369 @@
+# CTF Toolbox
+
+一套面向 CTF **Misc / 隐写 / 数据安全** 题的确定性工具层：五个自写的命令行工具、一套可复现的练习题生成器、一份配套的分流决策树，外面套了一个最小可用的 Web 界面（Vue 3 + FastAPI + SQLite）。它同时是**给 LLM Agent 配工具层**的一个最小完整案例——CTF 只是验证场景，架构本身与领域无关。
+
+> A deterministic tool layer for CTF misc & steganography challenges, and a minimal case study in tool design for LLM agents.
+> Python 3.8+。除 `lsb.py` 需要 [Pillow](https://pypi.org/project/Pillow/) 外，其余工具纯标准库。
+
+---
+
+## 为什么写这个
+
+Misc 题最常见的卡点不是"解不出来"，而是**拿到文件不知道第一步该干什么**。现成工具不是没有，问题在于：
+
+- 重量级工具（binwalk / foremost / steghide）在 Windows 上装起来麻烦；
+- 默认输出会把真正有用的那几行埋在几百行噪音里。
+
+所以这里按"一个问题一个工具"的粒度重写，目标是**跑完一条命令就能判断有没有货**。
+
+设计原则：
+
+1. **零配置**：`python xxx.py 文件` 直接跑，不需要写配置文件；
+2. **输出即结论**：过滤编译器样板串和随机噪音，flag 候选排在最前面；
+3. **可验证**：练习题由脚本生成、flag 已知，可以随时自测工具是否还有效。
+
+---
+
+## 作为 Agent 工具层的设计
+
+如果把这个仓库对着一套"模型 + 工具"的系统重新看，它要回答的其实是 agent 工程里最核心的那个问题：
+
+> **哪些步骤必须交给代码保证正确性，哪些可以交给模型去判断？**
+
+这里的答案是一条明确的分界线：
+
+| 层 | 在本仓库里的实现 | 为什么这样分工 |
+|---|---|---|
+| **路由** | `triage.py` 按魔数和字符集分类 | 分类规则是确定的。让模型判断"这是个什么文件"，既慢又可能编；代码判断是零成本且可复现的 |
+| **确定性工具** | `strings` / `carve` / `lsb` | 输入固定、输出可判定。这类任务交给模型只会引入随机性——`lsb.py` 的自动模式穷举 15 种组合，比让 LLM 猜该用哪个通道可靠得多 |
+| **调度策略** | [docs/调用逻辑.md](docs/调用逻辑.md) 的决策树 | 把"下一步该干什么"写成显式规则，而不是埋在 prompt 里 |
+| **兜底** | 工具全部失效时才交给 LLM | 模型的价值在**理解**（判断图片画的是什么、题目想考什么），不在执行 |
+
+这条分界线的依据不是"模型行不行"，而是**错误的代价**：
+- 分类和匹配类操作，模型出错是**静默**的（给你一个看起来合理的错误答案），代码出错是**响亮**的（抛异常或者搜不到）；
+- 只要存在一个确定性的判定方式，就应该用代码实现，把模型的调用额度留给真正需要理解的部分。
+
+这条分界线在代码里的落点是 [`server/toolbox.py`](server/toolbox.py)：每个工具登记 `label / desc / argv / parse` 四项，加一个新工具不用改后端路由，页面上会自动多出一个复选框。**工具清单是数据，调度是代码，模型不在里面**——这是接 LLM 之前应该先有的东西。
+
+同样的结构可以直接搬到别的领域：
+
+```
+输入 → [确定性路由] → [确定性工具链] → 未解决? → [模型理解] → 回到路由
+```
+
+把 `triage.py` 换成日志分类器、把 `carve.py` 换成数据提取器，架构一行都不用改。CTF 之所以适合做验证场景，是因为它有**明确的标准答案**——flag 挖出来就是挖出来了，能不能跑通一眼就能判断，这让工具层的正确性可以被自动检验。
+
+---
+
+## 目录结构
+
+```
+.
+├── tools/                      # 工具层：每个都是独立命令行程序
+│   ├── triage.py               # 拿到东西先跑它：判类型 + 告诉下一步调谁
+│   ├── strings.py              # 抠字符串 + 滤噪音 + 标注 flag 候选
+│   ├── carve.py                # 找出文件里嵌套的其他文件
+│   ├── lsb.py                  # 从像素最低位挖 LSB 隐写
+│   └── unpack.py               # 在内存里安全展开 ZIP（防 zip slip / 炸弹）
+├── server/                     # 接口层：FastAPI
+│   ├── main.py                 # 路由 + 参数校验 + 结果汇总
+│   ├── agent.py                # 调度器：规则版 / 模型版，模型失败自动回落规则
+│   ├── toolbox.py              # 工具注册表 + 子进程执行 + 输出解析
+│   └── db.py                   # SQLite 持久化（零安装，就是 app.db 一个文件）
+├── web/                        # 界面层：Vue 3 + Vite
+│   └── src/App.vue             # 上传、勾选工具、历史列表、按工具分块展示
+├── practice/                   # 练习题生成器与评测
+│   ├── gen.py                  # 编码题：base64 / hex / 套娃
+│   ├── gen_misc.py             # 文件尾追加题
+│   ├── gen_nested.py           # 嵌套压缩包题（可指定 flag 和文件名）
+│   ├── gen_lsb.py              # LSB 隐写题（可指定 flag 和文件名）
+│   ├── gen_exezip.py           # exe 尾部贴 ZIP：专门用来打规则先验的脸
+│   ├── eval.py                 # 评测：用已知答案的样本量工具层解出率 + 调度器对照
+│   ├── sqli_lab.py             # 本地 SQL 注入靶场
+│   └── portswigger_sqli_solutions.md   # PortSwigger 注入实验的解题笔记
+├── samples/                    # 已生成的练手样本
+└── docs/
+    ├── 作战手册.md              # 各类题的完整打法
+    └── 调用逻辑.md              # 分流决策树：什么情况调什么工具
+```
+
+四层之间靠约定连接，不靠互相知道：`main.py` 不知道界面长什么样，`tools/*.py` 不知道有后端——你在终端里敲 `python tools/strings.py x.png` 和通过页面点按钮，跑的是同一份代码。
+
+---
+
+## 快速开始
+
+### 命令行（只需 Python）
+
+```bash
+pip install pillow          # 只有 lsb.py / gen_lsb.py 需要
+
+python tools/triage.py samples/nested2.png    # 先判类型
+python tools/strings.py 你的样本.exe -f       # 只看 flag 候选（二进制样本需自备）
+python tools/carve.py samples/nested2.png -x  # 抠出嵌套文件
+python tools/lsb.py samples/lsb1.png          # 自动暴力试 LSB 组合
+python tools/unpack.py samples/nested2.png    # 直接展开里面的 ZIP
+```
+
+### 网页版（拖文件 → 勾工具 → 看结果，记录自动存库）
+
+需要两个终端窗口，**先起后端**：
+
+```bash
+# 窗口 1
+pip install fastapi uvicorn python-multipart
+cd server && python -m uvicorn main:app --reload --port 8000
+
+# 窗口 2
+cd web && npm install && npm run dev
+```
+
+然后浏览器打开 <http://localhost:5173>。
+
+```
+浏览器 (5173)
+   │  POST /api/analyze
+   ▼
+web/ ── Vue 3 ──► server/main.py ── FastAPI (8000)
+                       ├─► server/toolbox.py ──子进程──► tools/*.py
+                       └─► server/db.py ──► server/app.db (SQLite)
+```
+
+接口一共四个：`GET /api/health`、`GET /api/tools`（工具清单，前端据此渲染复选框）、`POST /api/analyze`（上传文件，可选 `tools=triage,strings`）、`GET /api/history`。
+
+---
+
+## 工具说明
+
+### `triage.py` —— 先判类型
+
+```bash
+python tools/triage.py http://example.com     # 链接
+python tools/triage.py samples/nested2.png    # 文件
+python tools/triage.py "ZmxhZ3t4eH0="         # 一串文字
+```
+
+按魔数和字符集判断输入属于哪一类，直接告诉你下一步该跑哪个工具——这是把 [调用逻辑](docs/调用逻辑.md) 里的决策树自动化后的版本。
+
+### `strings.py` —— 抠字符串
+
+```bash
+python tools/strings.py 文件 -f              # 只看 flag 候选（最快的用法）
+python tools/strings.py 文件 -e all -t       # 扫全部编码 + 显示偏移
+python tools/strings.py 文件 -a              # 全都看，不过滤
+```
+
+| 参数 | 作用 |
+|---|---|
+| `-f` | 只看 flag 候选 |
+| `-e ascii\|utf16le\|utf16be\|all` | 扫描编码，**扫 exe 用 `all`** |
+| `-t` | 显示十六进制偏移量 |
+| `-n 6` | 最小字符串长度（默认 4） |
+| `-a` | 全部显示，不隐藏噪音 |
+
+输出按可靠性分级：`FLAG`（命中 `flag{...}` 格式，最可靠）> `BOILER`（编译器/系统样板串，靠名单）> `TEXT` > `WORD` / `NOISE`（启发式）。
+
+### `carve.py` —— 找嵌套文件
+
+```bash
+python tools/carve.py 文件              # 只列出发现了什么
+python tools/carve.py 文件 -x           # 抠出来存成 原文件名.偏移.后缀
+python tools/carve.py 文件 -x -o 目录   # 抠到指定目录
+```
+
+原理是搜其他格式的魔数（`PK` / `Rar!` / `MZ` / `PNG` …）。像 `BM`、`MZ` 这种超短魔数在随机数据里极易撞车，所以额外做了结构校验——`MZ` 必须能找到合法 PE 头，`BM` 必须有合理的长度字段——避免大量假警。
+
+### `lsb.py` —— 挖像素里的秘密
+
+```bash
+python tools/lsb.py 图片                                        # 自动模式：暴力试组合
+python tools/lsb.py 图片 -c rgb -b 1 -o msb --dump > out.bin    # 指定组合导出原始字节
+```
+
+- 自动模式会遍历通道顺序 × 1~2 位 × 两种位序的组合；
+- 判据：payload 一定从第 0 个像素开始，所以**正确组合的开头会是一长串干净的可读字符**；
+- ⚠️ 只对 PNG / BMP 这类无损格式有效，JPEG 的压缩会破坏最低位。
+
+### `unpack.py` —— 在内存里解开压缩包
+
+```bash
+python tools/unpack.py samples/nested2.png   # 直接传拼在图片后面的 ZIP 也行
+```
+
+专门用来补上"抠出来之后还得解压"这一步。设计上有两条硬约束：
+
+| 风险 | 做法 |
+|---|---|
+| **Zip Slip**：包内条目写成 `../../evil.txt`，解压时写到目录外 | **完全不落盘**，只在内存里读，名字只用于显示；可疑路径额外标记 |
+| **Zip 炸弹**：几十 KB 的包解出几十 GB | 单文件 2 MB、合计 8 MB、最多 200 条上限；用 `read(上限+1)` 边读边计数，**不相信 ZIP 头里报的大小** |
+
+"里面没有 ZIP" 返回退出码 0 并打印一句说明——**没有找到东西是结论，不是故障**，不该让调用方以为出错了。
+
+---
+
+## 图片隐写的分层处理
+
+```
+拿到一张图
+ ├─ triage 判类型
+ ├─ strings 有东西？ → 第 1/2 层（尾部明文或 tEXt 块）
+ ├─ carve 有魔数？   → 第 1 层（嵌套文件）→ unpack 展开（ZIP）
+ └─ 都没有，图正常   → 第 3/4 层：lsb.py / 查宽高 / 看图本身
+```
+
+| 层 | 藏法 | 对应工具 | 状态 |
+|---|---|---|---|
+| 1 | 尾部追加明文 | `strings` | ✅ |
+| 1 | 嵌套 ZIP | `carve` + `unpack` | ✅ |
+| 1 | 嵌套 rar / 7z | `carve`（只能定位） | ❌ 缺解包 |
+| 2 | PNG tEXt 块 / EXIF | `strings`（部分） | ⚠️ 待补 |
+| 3 | LSB | `lsb.py` | ✅ |
+| 3 | 通道分离 / 调色板 | — | ❌ 缺 |
+| 4 | 改宽高 / 二维码 / 对比度 | — | ❌ 缺 |
+
+---
+
+## 练习题
+
+所有题目都由脚本生成，flag 在脚本里写死，可以改。生成后拿 `tools/` 里的工具去解，等于一套自带答案的回归测试。
+
+```bash
+python practice/gen.py            # 编码题
+python practice/gen_misc.py       # 尾部追加
+python practice/gen_nested.py     # 嵌套压缩包
+python practice/gen_lsb.py        # LSB 隐写
+python practice/sqli_lab.py       # 起一个本地 SQL 注入靶场
+```
+
+---
+
+## 评测：工具层到底行不行
+
+"输出看起来干净多了"不是结论，"10 道解出 10 道、误报 1 条"才是。`practice/eval.py` 会现场生成一批**flag 已知**的样本，跑遍全部工具，再跟答案比对：
+
+```bash
+python practice/eval.py           # 默认跑完删样本
+python practice/eval.py --keep    # 保留 samples/eval/ 方便手工复查
+```
+
+当前基线（每类 3 道，共 10 道，含 1 道双 flag 诱饵题）：
+
+```
+样本               期望由      实际解出           误报                         结论
+----------------------------------------------------------------------
+eval/lsb_1.png   lsb      lsb            —                          解出
+eval/lsb_2.png   lsb      lsb            —                          解出
+eval/lsb_3.png   lsb      lsb            —                          解出
+eval/nested_1.png unpack   unpack         —                          解出
+eval/nested_2.png unpack   unpack         —                          解出
+eval/nested_3.png unpack   unpack         —                          解出
+eval/exezip_1.exe unpack   unpack         —                          解出
+eval/exezip_2.exe unpack   unpack         —                          解出
+eval/exezip_3.exe unpack   unpack         —                          解出
+eval/misc.png    strings  triage,strings flag{haha_this_is_a_decoy} 解出
+
+解出 10/10　·　由期望的工具解出 10/10　·　换工具才解出 0　·　有误报的样本 1
+总耗时 5.7s
+```
+
+四件值得看的事：
+
+1. **`nested` 这一类最早是 0/3。** `carve` 明明找到了 ZIP 的位置，但没有任何工具会解压，链条断在中间——加了 `unpack.py` 之后才变成 3/3。**评测的价值就是让"看起来没问题"变成"确实有问题"。**
+2. **`misc` 那道有诱饵。** 图片尾部追加了两段明文，一段是假 flag 一段是真的，工具如实报告了两条。真实比赛只有一次提交机会，**报出来的第一个不一定是对的**。
+3. **误报数是给调参用的护栏。** 压缩噪音的时候，得盯着这个数字别把真 flag 一起压掉。
+4. **`exezip` 是专门为"打规则的脸"造的**：一个 PE 文件屁股后面贴一整个 deflate 压缩的 ZIP。`strings` 扫不到明文，`unpack` 却能解——因为 ZIP 把索引放在文件末尾，前面多贴一段数据它照样能定位。这一类在"全跑"下解得出，在"自动调度"下规则版会漏，见下一节。
+
+---
+
+## 自动调度：规则 vs 模型
+
+`--auto` 会在上面那遍之后再跑一轮**自动调度对照**：同一批样本，一次用规则调度，一次用模型（DeepSeek）调度，看谁解得快、谁解得准。
+
+```bash
+python practice/eval.py --auto     # 需要 .env 里有 DEEPSEEK_API_KEY，会花十几次 API 调用
+```
+
+### 第一轮：规则只会"按类型走常规顺序"
+
+（2026-11-11，`deepseek-flash`）
+
+```
+样本          期望由   规则版                                  模型版
+lsb_1.png     lsb      解出 strings→carve→unpack→lsb 5步 1.0s  解出 strings→carve→lsb 4步 5.4s
+lsb_2.png     lsb      解出 strings→carve→unpack→lsb 5步 1.0s  解出 strings→carve→lsb 4步 5.2s
+lsb_3.png     lsb      解出 strings→carve→unpack→lsb 5步 1.0s  解出 strings→carve→lsb 4步 5.5s
+nested_1.png  unpack   解出 strings→carve→unpack 4步 0.2s      解出 carve→unpack 3步 4.8s
+nested_2.png  unpack   解出 strings→carve→unpack 4步 0.2s      解出 strings→carve→unpack 4步 7.5s
+nested_3.png  unpack   解出 strings→carve→unpack 4步 0.2s      解出 strings→carve→lsb→unpack 5步 8.3s
+exezip_1.exe  unpack   未解出 strings 2步 0.1s                 解出 strings→carve→unpack 4步 5.8s
+exezip_2.exe  unpack   未解出 strings 2步 0.1s                 解出 strings→carve→unpack 4步 5.4s
+exezip_3.exe  unpack   未解出 strings 2步 0.1s                 解出 strings→carve→unpack 4步 5.8s
+misc.png      strings  解出 （直接收工） 1步 0.0s              解出 strings→carve 3步 7.9s
+
+解出数：规则 7/10　模型 10/10
+总步数：规则 34　模型 39
+```
+
+（一步 = 一次调度决定，含最后那次"收工"。triage 两种模式下都会先跑，序列从第一次调度决定开始。）
+
+**模型第一次买到了准确率，而且只买在那三道 `exezip` 上。** 规则版的 `PLAN` 对"Windows 程序"只安排了 `strings`，跑完没看到 flag 就收工——它不知道"摘要里有嵌套文件"意味着还有下文。模型的输入里能看到 `embedded: 1`，于是去 `carve → unpack` 挖了出来。**规则先验的失败方式是安静的：它不报错，它只是自信地停下。**
+
+### 第二轮：把模型的发现写回规则
+
+模型最有价值的产出不是那三个 flag，而是**"规则漏了什么"的证据**。于是 `rules_decide()` 加了一条：
+
+```python
+embedded = (tried.get("triage") or {}).get("embedded") or []
+if embedded and "unpack" in available and "unpack" not in tried:
+    return {"tool": "unpack", "reason": "triage 报了 N 处嵌套文件，先展开看内容", ...}
+```
+
+同样的样本重跑（下表只摘三行，汇总按全部 10 道算）：
+
+```
+样本          期望由   规则版                      模型版
+nested_1.png  unpack   解出 unpack 2步 0.1s        解出 strings→carve→unpack 4步 7.3s
+exezip_1.exe  unpack   解出 unpack 2步 0.1s        解出 strings→carve→unpack 4步 5.3s
+misc.png      strings  解出 （直接收工） 1步 0.0s   解出 lsb→strings 3步 6.3s
+
+解出数：规则 10/10　模型 10/10
+总步数：规则 28　模型 37
+```
+
+**规则追平了准确率，而且只用了 28 步、约 3.6 秒。** 模型 37 步、约 53 秒。这轮里模型没有一分准确率优势，还在 `misc` 上多跑了两步。
+
+### 这组实验里能带走的五件事
+
+1. **规则先验覆盖不到的题型，模型能补上；补上之后就该写回规则。** 用模型的原因不是"它更聪明"，而是**它能看见规则看不见的线索**（摘要里的 `embedded`）。这条发现一旦变成代码，模型在这类题上就没有存在必要了。
+2. **模型不是处处更聪明**：`misc` 那道 triage 已经把 flag 摆在摘要里了，它还是先跑了两个工具才停（两轮实测都是 3 步）。"已经挖到 flag 就立刻停"写在 prompt 第一条，它仍然不是每次都遵守。
+3. **`temperature: 0` 不等于确定**：三张 lsb 样本交给模型的摘要完全相同（类型、已跑步数、工具清单全都一样），不同跑次里它有时直接选 lsb、有时先跑 strings。**几次跑之间一两步的差异是噪声，不能当成 prompt 改动的效果。**
+4. **模型挂了会回落到规则**：有一轮模型连续两步没输出合法 JSON，调度自动切回规则（表里标"回退N"）。这是 `agent.py` 里 `decide()` 的分层，不是兜底口号。
+5. **单轮、10 道样本，分辨率有限。** 模型版自己的波动就有 ±2 步，别拿一次跑的数字下强结论。
+
+**结论**：这组评测能回答的不是"要不要模型"，而是"模型该放在哪"——**放在规则跑完、结果还说不清的时候，让它看摘要补判断；它的产出应该回流成规则，而不是长期占着调度位。**
+
+---
+
+## 已知局限
+
+- `carve.py` 只做魔数匹配 + 少量结构校验，不是完整的文件系统解析器，遇到分片存储/加密容器无能为力；
+- `unpack.py` 只认 ZIP，rar / 7z / tar 不支持（加它们要引外部依赖，暂缓）；
+- `lsb.py` 的自动模式只覆盖逐位读取这一种模型，不处理调色板索引、通道间插值、位平面切分等变体；
+- `strings.py` 的 tEXt / EXIF 提取是顺带做的，不完整，正式场景请用 `exiftool`；
+- `server/toolbox.py` 靠**正则解析工具的标准输出**拿到结构化数据——工具改了输出格式，解析器就会静默失效。这是"工具是黑盒程序"这个设计的代价，缓解办法是 `practice/eval.py` 这条回归测试线。
+
+### 还没做的
+
+- 后端解压只落在内存里，**不提供"下载抠出来的文件"**——要做就得引入临时文件生命周期管理；
+- 页面上的"该跑哪个工具"仍然由人勾选，没有自动调度（这是有意保留的：先有可靠的工具层，再接模型）。
+
+---
+
+## 说明
+
+- 工具与笔记均为个人学习用途。`practice/portswigger_sqli_solutions.md` 是对 [PortSwigger Web Security Academy](https://portswigger.net/web-security) 官方靶场的个人解题笔记，靶场本身版权归 PortSwigger 所有。
+- 请仅在**获得授权**的目标上使用这些工具（CTF 靶场、自己的实验环境、有书面授权的渗透测试）。
+
+## License
+
+MIT

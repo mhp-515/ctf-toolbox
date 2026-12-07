@@ -1,0 +1,51 @@
+# 本地环境 / 体积过大，不进仓库
+vendor/
+wordlists/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# 工具运行产生的中间产物
+samples/*.zip
+samples/*.zipend
+samples/nested.png.*
+samples/nested_out/
+*.carved
+*.dump
+out.bin
+
+# 密钥（.env.example 是模板，可以进仓库；.env 是真实值，绝不能进）
+.env
+.env.local
+
+# 运行期数据（数据库是本地状态，不进仓库）
+*.db
+*.sqlite
+*.sqlite3
+samples/a.png
+samples/eval/
+
+# 日志与临时文件
+*.log
+*.tmp
+
+# 前端依赖 / 构建产物
+node_modules/
+dist/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 比赛内部资料：只留本地，不进仓库
+docs/备赛方案-提交小组.md
+
+# 来源不明的二进制样本，不进公开仓库
+samples/base.exe
