@@ -98,12 +98,21 @@ def llm_off():
             os.environ["DEEPSEEK_API_KEY"] = key
 
 
-def run_auto(path, use_llm):
-    """自动模式跑一遍，返回 (结果字典, 步骤列表)"""
-    if use_llm:
+def run_auto(path, use_llm, mode="fc"):
+    """自动模式跑一遍，返回 (结果字典, 步骤列表)。
+
+    规则版固定用 rules；模型版按 mode 切换 fc / hybrid / json。
+    """
+    saved = agent.DECISION_MODE
+    try:
+        if not use_llm:
+            agent.DECISION_MODE = "rules"
+            with llm_off():
+                return agent.run_agent(str(path))
+        agent.DECISION_MODE = mode
         return agent.run_agent(str(path))
-    with llm_off():
-        return agent.run_agent(str(path))
+    finally:
+        agent.DECISION_MODE = saved
 
 
 def _w(s):
@@ -120,11 +129,21 @@ def _seq(steps):
     return "→".join(s["tool"] for s in steps if s["tool"]) or "（直接收工）"
 
 
-def auto_table(cases):
+def pct(values, p):
+    """简单百分位：排序后取 p 分位，样本少时够用"""
+    if not values:
+        return 0.0
+    values = sorted(values)
+    idx = max(0, min(len(values) - 1, int(round(p / 100 * (len(values) - 1)))))
+    return values[idx]
+
+
+def auto_table(cases, mode="fc"):
     """规则 vs 模型 的对照表"""
     stat = {"rules_solved": 0, "llm_solved": 0, "rules_steps": 0, "llm_steps": 0,
             "llm_fallbacks": 0, "total": 0}
     rows = []
+    model_lat = []
 
     for case in cases:
         path = ROOT / "samples" / case[0]
@@ -135,8 +154,9 @@ def auto_table(cases):
         r_time = time.time() - t0
 
         t0 = time.time()
-        l_res, l_steps = run_auto(path, use_llm=True)
+        l_res, l_steps = run_auto(path, use_llm=True, mode=mode)
         l_time = time.time() - t0
+        model_lat.extend(s.get("decide_ms", 0.0) for s in l_steps)
 
         r_ok = expect in [f for r in r_res.values() for f in (r.get("flags") or [])]
         l_ok = expect in [f for r in l_res.values() for f in (r.get("flags") or [])]
@@ -157,7 +177,7 @@ def auto_table(cases):
         rows.append((Path(case[0]).name, case[2], r_cell, l_cell))
 
     # 列宽按内容自适应，不然模型那一列一长就全歪了
-    head = ("样本", "期望由", "规则版", "模型版")
+    head = ("样本", "期望由", "规则版", f"模型版({mode})")
     widths = [max([_w(head[i])] + [_w(row[i]) for row in rows]) + 2 for i in range(4)]
     print("\n=== 自动调度对照（同一批样本，只换调度器）===\n")
     line = "".join(_pad(head[i], widths[i]) for i in range(4))
@@ -167,7 +187,11 @@ def auto_table(cases):
         print("".join(_pad(r[i], widths[i]) for i in range(4)))
 
     print(f"\n解出数：规则 {stat['rules_solved']}/{stat['total']}"
-          f"　模型 {stat['llm_solved']}/{stat['total']}")
+          f"　模型({mode}) {stat['llm_solved']}/{stat['total']}")
+    if model_lat:
+        print(f"模型决策延迟：p50 {pct(model_lat, 50):.0f}ms"
+              f"　p95 {pct(model_lat, 95):.0f}ms"
+              "（每步一次模型调用；规则快通道那步为 0）")
     print(f"总步数：规则 {stat['rules_steps']}　模型 {stat['llm_steps']}"
           "（一步 = 一次调度决定，含最后那次\"收工\"）")
     print("triage 两种模式下都会先跑，表里的序列从第一次调度决定开始")
@@ -178,6 +202,11 @@ def auto_table(cases):
 def main():
     keep = "--keep" in sys.argv
     auto = "--auto" in sys.argv
+    mode = "fc"
+    if "--mode" in sys.argv:
+        i = sys.argv.index("--mode")
+        if i + 1 < len(sys.argv):
+            mode = sys.argv[i + 1]
     cases = build_case_list()
 
     rows = []
@@ -242,7 +271,7 @@ def main():
 
     # 自动调度对照：同样的样本，只换"谁决定下一步"
     if auto:
-        auto_table(cases)
+        auto_table(cases, mode)
 
     if not keep:
         shutil.rmtree(OUTDIR, ignore_errors=True)

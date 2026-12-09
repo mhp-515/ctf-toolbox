@@ -18,6 +18,7 @@ tool 为 None 表示"可以收工了"。
 import json
 import os
 import re
+import time
 import urllib.request
 from pathlib import Path
 
@@ -48,6 +49,11 @@ TIMEOUT = 20
 
 MAX_STEPS = 5
 
+# 决策方式：hybrid = 规则快通道 + 原生 function calling（默认）
+#           fc = 纯模型；json = 旧版让模型输出 JSON；rules = 纯规则
+# 用环境变量切换，评测时几组对照不用改代码
+DECISION_MODE = os.environ.get("AGENT_DECISION", "hybrid")
+
 # 上一次模型调用的原始输出和回退原因（调试用，也用于给用户解释）
 LAST = {"raw": "", "fallback": ""}
 
@@ -77,6 +83,136 @@ SYSTEM_PROMPT = """你是一个文件分析调度器。你只能从给定工具�
 
 只输出一个 JSON 对象，不要任何解释文字：
 {"tool": "<工具名>" 或 null, "reason": "<一句话，20 字以内>"}"""
+
+
+FC_SYSTEM_PROMPT = """你是文件分析调度器。每次只调用一个函数，不要输出普通文字。
+
+规则：
+1. 已经挖到 flag 就调用 finish。
+2. 不要调用已经跑过的工具。
+3. 优先便宜、可能出结果的工具，能用一步解决别用三步。
+4. 只能从提供的函数里选，不要编造工具名。
+5. 文件结构不明或 triage 报了嵌套文件时，优先确认结构（triage / unpack）。
+6. 在 reason 参数里写一句为什么选它。"""
+
+
+def _fc_schemas(candidates, tools_desc):
+    """把候选工具转成 OpenAI 兼容的 function schema，再加一个 finish 让模型能主动收工"""
+    schemas = []
+    for name in candidates:
+        schemas.append({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": tools_desc.get(name, ""),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "reason": {
+                            "type": "string",
+                            "description": "一句话说明为什么选它（20 字以内）",
+                        }
+                    },
+                    "required": [],
+                },
+            },
+        })
+    schemas.append({
+        "type": "function",
+        "function": {
+            "name": "finish",
+            "description": "已经挖到 flag，或剩余工具都不该再跑时调用，结束分析",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {"type": "string", "description": "一句话说明为什么结束"}
+                },
+                "required": [],
+            },
+        },
+    })
+    return schemas
+
+
+def _post_chat(payload, key, timeout=TIMEOUT):
+    req = urllib.request.Request(
+        API_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {key}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def llm_decide_fc(state, available, tools_desc):
+    """原生 function calling：模型必须选一个工具或 finish。
+
+    和 llm_decide 的区别：不靠提示词约束 JSON 格式，工具清单走 API 的 tools 字段。
+    """
+    key = os.environ.get("DEEPSEEK_API_KEY")
+    if not key:
+        LAST["fallback"] = "没设置 DEEPSEEK_API_KEY"
+        return None
+
+    candidates = [n for n in available if n not in state["tried"]]
+    if not candidates:
+        return {"tool": None, "reason": "工具都跑过了", "source": "rules"}
+
+    user = {
+        "文件类型": state.get("kind", ""),
+        "已跑过的工具": summarize(state["tried"]),
+        "还没跑的工具": {n: tools_desc.get(n, "") for n in candidates},
+        "剩余可跑步数": MAX_STEPS - len(state["tried"]),
+    }
+
+    payload = {
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": FC_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(user, ensure_ascii=False)},
+        ],
+        "tools": _fc_schemas(candidates, tools_desc),
+        # 你的模型实测：auto 会直接输出文字，required 才稳定返回 tool_calls
+        "tool_choice": "required",
+        "temperature": 0,
+        "max_tokens": 300,
+    }
+
+    try:
+        body = _post_chat(payload, key)
+        message = body["choices"][0]["message"]
+        calls = message.get("tool_calls") or []
+    except Exception as e:   # 网络/额度/格式问题一律回落
+        LAST["fallback"] = f"请求失败（{type(e).__name__}）"
+        return None
+
+    if not calls:
+        LAST["fallback"] = "模型没有返回 tool_calls"
+        return None
+
+    call = calls[0]
+    function = call.get("function") or {}
+    name = function.get("name", "")
+    try:
+        args = json.loads(function.get("arguments") or "{}")
+    except json.JSONDecodeError:
+        args = {}
+    reason = args.get("reason", "") if isinstance(args, dict) else ""
+    LAST["raw"] = json.dumps(call, ensure_ascii=False)
+
+    if name == "finish":
+        LAST["fallback"] = ""
+        return {"tool": None, "reason": reason or "模型判断可以结束", "source": "llm-fc"}
+
+    if name not in candidates:
+        LAST["fallback"] = f"模型选了不可用的工具：{name!r}"
+        return None
+
+    LAST["fallback"] = ""
+    return {"tool": name, "reason": reason or f"模型选择 {name}", "source": "llm-fc"}
 
 
 def _plan_for(kind):
@@ -201,9 +337,42 @@ def llm_decide(state, available, tools_desc):
     return {"tool": tool, "reason": data.get("reason", ""), "source": "llm"}
 
 
+def high_conf_rule(state, available):
+    """高置信度快通道：只拦两种规则判断得死、模型实测会漏的情况。
+
+    这条路径零成本、零延迟，而且不依赖模型 —— 评测里 nested_1 就是模型
+    明明看到 triage 报了嵌套文件，还是去跑 strings/carve/lsb 导致漏解。
+    """
+    tried = state["tried"]
+
+    if any(r.get("flags") for r in tried.values()):
+        return {"tool": None, "reason": "已经挖到 flag，停手", "source": "rules-fast"}
+
+    embedded = (tried.get("triage") or {}).get("embedded") or []
+    if embedded and "unpack" in available and "unpack" not in tried:
+        return {
+            "tool": "unpack",
+            "reason": f"triage 报了 {len(embedded)} 处嵌套文件，先展开看内容",
+            "source": "rules-fast",
+        }
+    return None
+
+
 def decide(state, available, tools_desc):
-    """先用模型，模型不可用就用规则 —— 并且把"为什么没用上模型"说清楚"""
-    decision = llm_decide(state, available, tools_desc)
+    """按 DECISION_MODE 选决策方式；模型不可用就用规则，并说明为什么"""
+    if DECISION_MODE == "rules":
+        return rules_decide(state, available)
+
+    if DECISION_MODE == "hybrid":
+        fast = high_conf_rule(state, available)
+        if fast:
+            return fast
+
+    if DECISION_MODE == "json":
+        decision = llm_decide(state, available, tools_desc)
+    else:
+        decision = llm_decide_fc(state, available, tools_desc)
+
     if decision:
         return decision
 
@@ -217,22 +386,44 @@ def run_agent(path):
     """自动模式的完整流程：triage 定类型，然后一轮轮问"下一步跑什么"
 
     放在这里而不是 main.py，是为了评测脚本能直接调用，不用起 FastAPI。
+    每一步记录决策耗时和工具执行耗时，用于评测 p50/p95 延迟。
     """
+    total_start = time.perf_counter()
+
+    triage_start = time.perf_counter()
     results = {"triage": toolbox.run("triage", path)}   # 类型必须确定，这步不让模型决定
+    triage_ms = round((time.perf_counter() - triage_start) * 1000, 1)
+
     steps = []
     available = list(toolbox.TOOLS)
     tools_desc = {t["name"]: t["desc"] for t in toolbox.available()}
 
     for _ in range(MAX_STEPS):
         state = {"kind": results["triage"].get("kind", ""), "tried": results}
+
+        decide_start = time.perf_counter()
         decision = decide(state, available, tools_desc)
-        steps.append({
+        decide_ms = round((time.perf_counter() - decide_start) * 1000, 1)
+
+        step = {
             "tool": decision["tool"],
             "reason": decision["reason"],
             "source": decision["source"],
-        })
+            "decide_ms": decide_ms,
+            "run_ms": 0.0,
+        }
+        steps.append(step)
         if not decision["tool"]:
             break
-        results[decision["tool"]] = toolbox.run(decision["tool"], path)
 
+        run_start = time.perf_counter()
+        results[decision["tool"]] = toolbox.run(decision["tool"], path)
+        step["run_ms"] = round((time.perf_counter() - run_start) * 1000, 1)
+
+    LAST["timing"] = {
+        "mode": DECISION_MODE,
+        "triage_ms": triage_ms,
+        "total_ms": round((time.perf_counter() - total_start) * 1000, 1),
+        "steps": steps,
+    }
     return results, steps

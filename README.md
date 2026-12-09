@@ -67,7 +67,7 @@ Misc 题最常见的卡点不是"解不出来"，而是**拿到文件不知道�
 │   └── unpack.py               # 在内存里安全展开 ZIP（防 zip slip / 炸弹）
 ├── server/                     # 接口层：FastAPI
 │   ├── main.py                 # 路由 + 参数校验 + 结果汇总
-│   ├── agent.py                # 调度器：规则版 / 模型版，模型失败自动回落规则
+│   ├── agent.py                # 调度器：rules / fc / hybrid，模型失败自动回落规则
 │   ├── toolbox.py              # 工具注册表 + 子进程执行 + 输出解析
 │   └── db.py                   # SQLite 持久化（零安装，就是 app.db 一个文件）
 ├── web/                        # 界面层：Vue 3 + Vite
@@ -332,6 +332,43 @@ misc.png      strings  解出 （直接收工） 1步 0.0s   解出 lsb→string
 
 **规则追平了准确率，而且只用了 28 步、约 3.6 秒。** 模型 37 步、约 53 秒。这轮里模型没有一分准确率优势，还在 `misc` 上多跑了两步。
 
+### 第三轮：原生 Function Calling + 规则快通道
+
+前两轮的"模型版"靠提示词约束它输出 JSON。这一轮改用 API 原生的 `tools` / `tool_calls`，并加了一个 `hybrid` 模式：**高置信度规则信号直接走规则，其余交给模型。**
+
+```bash
+python practice/eval.py --auto --mode hybrid   # 也可以 --mode fc / json
+```
+
+（2026-12-09，`deepseek-flash`）
+
+```
+样本          期望由   规则版                                  模型版(hybrid)
+lsb_1.png     lsb      解出 strings→carve→unpack→lsb 5步 1.0s  解出 strings→lsb 3步 3.7s
+lsb_2.png     lsb      解出 strings→carve→unpack→lsb 5步 1.0s  解出 strings→lsb 3步 3.1s
+lsb_3.png     lsb      解出 strings→carve→unpack→lsb 5步 1.0s  解出 strings→lsb 3步 3.7s
+nested_1.png  unpack   解出 unpack 2步 0.1s                    解出 unpack 2步 0.1s
+nested_2.png  unpack   解出 unpack 2步 0.1s                    解出 unpack 2步 0.1s
+nested_3.png  unpack   解出 unpack 2步 0.1s                    解出 unpack 2步 0.1s
+exezip_1.exe  unpack   解出 unpack 2步 0.1s                    解出 unpack 2步 0.1s
+exezip_2.exe  unpack   解出 unpack 2步 0.1s                    解出 unpack 2步 0.1s
+exezip_3.exe  unpack   解出 unpack 2步 0.1s                    解出 unpack 2步 0.1s
+misc.png      strings  解出 （直接收工） 1步 0.0s              解出 （直接收工） 1步 0.0s
+
+解出数：规则 10/10　模型(hybrid) 10/10
+总步数：规则 28　模型 22
+模型决策延迟：p50 0ms　p95 1515ms
+```
+
+同一天同一批样本，纯 `fc` 是 9/10、31 步，漏掉了 `nested_1`；`hybrid` 是 10/10、22 步。
+
+**这一轮得到的四件事：**
+
+1. **原生 function calling 先解决"格式可靠性"**：不用再从自由文本里抠 JSON，`tool_calls` 是结构化返回，解析失败率明显下降。
+2. **但模型仍会忽略显式线索**：`nested_1` 的摘要里明明有 `embedded: 1`，它还是先跑 strings/carve/lsb。**高置信度规则要放在模型前面，不是后面。**
+3. **快通道不是降级**：hybrid 里 7/10 的样本没调用模型（0ms），只有 LSB 这类"规则顺序笨、模型更会省步骤"的交给它；总步数反而从 28 降到 22。
+4. **延迟要分开记**：决定耗时和工具执行耗时是两回事，p50/p95 比"总时长"更能说明模型花在哪。
+
 ### 这组实验里能带走的五件事
 
 1. **规则先验覆盖不到的题型，模型能补上；补上之后就该写回规则。** 用模型的原因不是"它更聪明"，而是**它能看见规则看不见的线索**（摘要里的 `embedded`）。这条发现一旦变成代码，模型在这类题上就没有存在必要了。
@@ -340,7 +377,7 @@ misc.png      strings  解出 （直接收工） 1步 0.0s   解出 lsb→string
 4. **模型挂了会回落到规则**：有一轮模型连续两步没输出合法 JSON，调度自动切回规则（表里标"回退N"）。这是 `agent.py` 里 `decide()` 的分层，不是兜底口号。
 5. **单轮、10 道样本，分辨率有限。** 模型版自己的波动就有 ±2 步，别拿一次跑的数字下强结论。
 
-**结论**：这组评测能回答的不是"要不要模型"，而是"模型该放在哪"——**放在规则跑完、结果还说不清的时候，让它看摘要补判断；它的产出应该回流成规则，而不是长期占着调度位。**
+**结论**：这组评测能回答的不是"要不要模型"，而是"模型该放在哪"——**放在规则跑完、结果还说不清的时候，让它看摘要补判断；它的产出应该回流成规则，而不是长期占着调度位。** 第三轮把这个结论落成了代码：`hybrid` 让规则快通道先拦两种高置信度信号，模型只处理剩下的 3 道 LSB——准确率不掉，步数还少 6 步。
 
 ---
 
