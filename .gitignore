@@ -22,6 +22,9 @@ out.bin
 .env
 .env.local
 
+# RAG 索引（可从 knowledge/ 重建，不进仓库）
+data/
+
 # 运行期数据（数据库是本地状态，不进仓库）
 *.db
 *.sqlite

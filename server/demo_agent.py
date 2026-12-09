@@ -9,7 +9,11 @@
     set AGENT_DECISION=rules
     set AGENT_DECISION=fc
     set AGENT_DECISION=json
+
+启用知识库检索：
+    set AGENT_RAG=1
 """
+import json
 import sys
 
 import agent
@@ -48,6 +52,13 @@ def main():
         " triage:", timing.get("triage_ms"), "ms",
         " total:", timing.get("total_ms"), "ms",
     )
+    if timing.get("rag") and timing.get("rag") != "off":
+        trace = timing.get("rag_trace") or {}
+        print(
+            f"rag({timing.get('rag')}): {timing.get('rag_ms')}ms, "
+            f"{timing.get('rag_hits')} 条参考, "
+            f"trace={json.dumps(trace, ensure_ascii=False)}"
+        )
     return 0
 
 

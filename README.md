@@ -69,6 +69,8 @@ Misc 题最常见的卡点不是"解不出来"，而是**拿到文件不知道�
 │   ├── main.py                 # 路由 + 参数校验 + 结果汇总
 │   ├── agent.py                # 调度器：rules / fc / hybrid，模型失败自动回落规则
 │   ├── toolbox.py              # 工具注册表 + 子进程执行 + 输出解析
+│   ├── rag.py                  # 知识库切分 + TF-IDF + FAISS 检索
+│   ├── demo_agent.py           # 命令行跑一遍自动分析，打印每步来源与耗时
 │   └── db.py                   # SQLite 持久化（零安装，就是 app.db 一个文件）
 ├── web/                        # 界面层：Vue 3 + Vite
 │   └── src/App.vue             # 上传、勾选工具、历史列表、按工具分块展示
@@ -81,6 +83,7 @@ Misc 题最常见的卡点不是"解不出来"，而是**拿到文件不知道�
 │   ├── eval.py                 # 评测：用已知答案的样本量工具层解出率 + 调度器对照
 │   ├── sqli_lab.py             # 本地 SQL 注入靶场
 │   └── portswigger_sqli_solutions.md   # PortSwigger 注入实验的解题笔记
+├── knowledge/                  # RAG 知识库：工具用法、题型套路、失败模式
 ├── samples/                    # 已生成的练手样本
 └── docs/
     ├── 作战手册.md              # 各类题的完整打法
@@ -97,6 +100,7 @@ Misc 题最常见的卡点不是"解不出来"，而是**拿到文件不知道�
 
 ```bash
 pip install pillow          # 只有 lsb.py / gen_lsb.py 需要
+pip install faiss-cpu       # 只有知识库检索（RAG）需要，可选
 
 python tools/triage.py samples/nested2.png    # 先判类型
 python tools/strings.py 你的样本.exe -f       # 只看 flag 候选（二进制样本需自备）
@@ -380,6 +384,48 @@ misc.png      strings  解出 （直接收工） 1步 0.0s              解出 �
 **结论**：这组评测能回答的不是"要不要模型"，而是"模型该放在哪"——**放在规则跑完、结果还说不清的时候，让它看摘要补判断；它的产出应该回流成规则，而不是长期占着调度位。** 第三轮把这个结论落成了代码：`hybrid` 让规则快通道先拦两种高置信度信号，模型只处理剩下的 3 道 LSB——准确率不掉，步数还少 6 步。
 
 ---
+
+## 知识库检索（RAG）
+
+`knowledge/` 放工具用法、题型套路、失败模式；`server/rag.py` 负责切分、向量化和检索。
+
+- **切分**：按 Markdown 标题切段；长段 500 字滑窗，80 字重叠
+- **向量**：TF-IDF（ASCII 词 + 中文字符二元组），L2 归一化
+- **索引**：FAISS `IndexFlatIP`，落在 `data/rag/`（gitignore，可重建）
+- **自动重建**：知识库文件的 mtime/大小指纹变了就重建
+
+```bash
+pip install faiss-cpu
+cd server
+python rag.py --build                     # 建索引
+python rag.py "exe 后面藏了 zip 怎么找"    # 检索
+python rag.py "LSB 隐写怎么解" -k 3
+```
+
+接入调度器（检索结果作为 `参考资料` 塞进模型输入）：
+
+```bash
+set AGENT_RAG=1        # 基础检索：查一次，直接塞给模型
+set AGENT_RAG=self     # Self-RAG：检索 → 打分 → 不够就重写再查
+python demo_agent.py ..\samples\lsb1.png
+```
+
+**Self-RAG 模式**（`AGENT_RAG=self`）：
+
+1. 检索 top-3
+2. 模型逐条判断相关性，过滤掉不相关的
+3. 全被过滤 → 改写 query 再检索一次（最多 1 次）
+4. **词面 top-1 永远保留**——实测打分模型会把最相关的“什么时候跑”判掉，不能让它删掉唯一强线索
+
+**惰性触发**：检索只在“确实要问模型”时发生。`nested2` 走规则快通道，RAG 延迟是 0；`lsb1` 需要模型决策，才付约 1.9s 的打分开销。
+
+实测（2026-12-09，`deepseek-flash`）：
+
+- 检索本身 3–5ms；首次进程内加载索引约 190ms
+- `lsb1.png`：基础检索 3.9s 解出；Self-RAG 约 7.5s（多一次打分调用），3 条参考全部保留
+- `nested2.png`：规则快通道 0.1s 解出，RAG 0ms
+
+**为什么先用 TF-IDF 而不是 BGE/API embedding**：离线、零模型下载、CTF 文档关键词密集，先拿到可跑的基线。接口已经留好，把 `vectorize_query` 换成 BGE-M3 或 API embedding 就能升级成语义检索；下一步才是 Self-RAG（检索前判断要不要查、检索后给文档打分、不够就重写查询）。
 
 ## 已知局限
 

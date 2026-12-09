@@ -54,6 +54,10 @@ MAX_STEPS = 5
 # 用环境变量切换，评测时几组对照不用改代码
 DECISION_MODE = os.environ.get("AGENT_DECISION", "hybrid")
 
+# 知识库检索模式：off（默认）/ basic（检索一次）/ self（检索 + 打分 + 重写）
+_AGENT_RAG = os.environ.get("AGENT_RAG", "0")
+RAG_MODE = {"1": "basic", "basic": "basic", "self": "self"}.get(_AGENT_RAG, "off")
+
 # 上一次模型调用的原始输出和回退原因（调试用，也用于给用户解释）
 LAST = {"raw": "", "fallback": ""}
 
@@ -167,6 +171,12 @@ def llm_decide_fc(state, available, tools_desc):
         "还没跑的工具": {n: tools_desc.get(n, "") for n in candidates},
         "剩余可跑步数": MAX_STEPS - len(state["tried"]),
     }
+    if state.get("rag"):
+        user["参考资料"] = [
+            {"source": r.get("source", ""), "heading": r.get("heading", ""),
+             "text": r.get("text", "")[:300]}
+            for r in state["rag"]
+        ]
 
     payload = {
         "model": MODEL,
@@ -291,6 +301,12 @@ def llm_decide(state, available, tools_desc):
         "还没跑的工具": tools_desc,
         "剩余可跑步数": MAX_STEPS - len(state["tried"]),
     }
+    if state.get("rag"):
+        user["参考资料"] = [
+            {"source": r.get("source", ""), "heading": r.get("heading", ""),
+             "text": r.get("text", "")[:300]}
+            for r in state["rag"]
+        ]
 
     payload = {
         "model": MODEL,
@@ -382,6 +398,18 @@ def decide(state, available, tools_desc):
     return decision
 
 
+def _rag_query(triage, path):
+    """用 triage 的结果拼检索 query：类型 + 题型 + 嵌套文件名 + 后缀"""
+    parts = [triage.get("kind", ""), triage.get("category", "")]
+    embedded = triage.get("embedded") or []
+    if embedded:
+        parts.append("嵌套文件 " + " ".join(str(e.get("name", "")) for e in embedded))
+    suffix = Path(path).suffix.lstrip(".")
+    if suffix:
+        parts.append(suffix)
+    return " ".join(p for p in parts if p).strip()
+
+
 def run_agent(path):
     """自动模式的完整流程：triage 定类型，然后一轮轮问"下一步跑什么"
 
@@ -398,12 +426,48 @@ def run_agent(path):
     available = list(toolbox.TOOLS)
     tools_desc = {t["name"]: t["desc"] for t in toolbox.available()}
 
-    for _ in range(MAX_STEPS):
-        state = {"kind": results["triage"].get("kind", ""), "tried": results}
+    rag_refs = []
+    rag_ms = 0.0
+    rag_trace = {}
+    rag_loaded = False
 
-        decide_start = time.perf_counter()
-        decision = decide(state, available, tools_desc)
-        decide_ms = round((time.perf_counter() - decide_start) * 1000, 1)
+    for _ in range(MAX_STEPS):
+        state = {
+            "kind": results["triage"].get("kind", ""),
+            "tried": results,
+            "rag": rag_refs,
+        }
+
+        # 惰性检索：只有确实要问模型时才查知识库。
+        # 规则快通道能直接收工的样本（已挖到 flag / triage 报嵌套）不该付检索延迟。
+        fast = high_conf_rule(state, available) if DECISION_MODE == "hybrid" else None
+        if fast is not None:
+            decision = fast
+            decide_ms = 0.0
+        else:
+            if RAG_MODE != "off" and not rag_loaded:
+                rag_start = time.perf_counter()
+                query = _rag_query(results["triage"], path)
+                try:
+                    if RAG_MODE == "self":
+                        import self_rag
+                        rag_refs, rag_trace = self_rag.retrieve(
+                            query, k=3, context=results["triage"].get("category", "")
+                        )
+                    else:
+                        import rag as rag_mod
+                        rag_refs = rag_mod.search(query, k=3)
+                except Exception as e:
+                    # 知识库没建好 / faiss 没装 / 模型挂了，都不影响主流程
+                    rag_refs = []
+                    rag_trace = {"error": type(e).__name__}
+                rag_ms = round((time.perf_counter() - rag_start) * 1000, 1)
+                rag_loaded = True
+                state["rag"] = rag_refs
+
+            decide_start = time.perf_counter()
+            decision = decide(state, available, tools_desc)
+            decide_ms = round((time.perf_counter() - decide_start) * 1000, 1)
 
         step = {
             "tool": decision["tool"],
@@ -422,6 +486,10 @@ def run_agent(path):
 
     LAST["timing"] = {
         "mode": DECISION_MODE,
+        "rag": RAG_MODE,
+        "rag_ms": rag_ms,
+        "rag_hits": len(rag_refs),
+        "rag_trace": rag_trace,
         "triage_ms": triage_ms,
         "total_ms": round((time.perf_counter() - total_start) * 1000, 1),
         "steps": steps,
