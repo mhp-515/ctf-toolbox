@@ -1,7 +1,10 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 
-const API = 'http://127.0.0.1:8000'
+// 开发时连 8000；构建时传 VITE_API_BASE="" 走同源（由 FastAPI 托管 web/dist）
+const API = import.meta.env.VITE_API_BASE !== undefined
+  ? import.meta.env.VITE_API_BASE
+  : 'http://127.0.0.1:8000'
 
 const file = ref(null)
 const history = ref([])

@@ -10,11 +10,16 @@ SQLite 持久化层：一条分析记录存一行。
     flags / embedded 存的是 JSON 字符串（SQLite 没有数组类型），读出来再解码。
 """
 import json
+import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent / "app.db"
+# 容器里把数据库放到可写卷（/app/data）；本地默认还是 server/app.db
+DB_PATH = Path(os.environ.get(
+    "CTF_DB_PATH",
+    str(Path(__file__).resolve().parent / "app.db"),
+))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS analysis (

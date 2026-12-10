@@ -59,6 +59,9 @@ Misc 题最常见的卡点不是"解不出来"，而是**拿到文件不知道�
 
 ```
 .
+├── Dockerfile                  # 多阶段构建：Node 编前端 → Python 运行时
+├── docker-compose.yml          # 只读根文件系统 + 数据卷 + 资源限制
+├── requirements.txt            # 运行时依赖（含 faiss-cpu）
 ├── tools/                      # 工具层：每个都是独立命令行程序
 │   ├── triage.py               # 拿到东西先跑它：判类型 + 告诉下一步调谁
 │   ├── strings.py              # 抠字符串 + 滤噪音 + 标注 flag 候选
@@ -136,6 +139,48 @@ web/ ── Vue 3 ──► server/main.py ── FastAPI (8000)
 接口一共四个：`GET /api/health`、`GET /api/tools`（工具清单，前端据此渲染复选框）、`POST /api/analyze`（上传文件，可选 `tools=triage,strings`）、`GET /api/history`。
 
 ---
+
+## 部署（Docker）
+
+### 一键启动
+
+```bash
+cp .env.example .env          # 填 DEEPSEEK_API_KEY（可选，没有就纯规则）
+docker compose up --build -d
+# 打开 http://localhost:8000
+```
+
+前端在构建阶段打包成静态文件，由 FastAPI **同源托管**；不需要 nginx，也不会有 CORS 问题。
+
+### 镜像里的安全措施
+
+- 多阶段构建：Node 22 编前端 → Python 3.12 运行时
+- 非 root（uid 10001）
+- 只读根文件系统 + `tmpfs /tmp` + `cap_drop: ALL` + `no-new-privileges`
+- 只有 `/app/data` 卷可写（SQLite、RAG 索引、失败日志）
+- 资源限制：1GB 内存 / 2 CPU
+- 健康检查：`/api/health`
+
+### 不起容器也能跑生产形态
+
+```bash
+cd web && VITE_API_BASE="" npm run build
+cd ../server && python -m uvicorn main:app --port 8000
+```
+
+### 架构
+
+```
+浏览器
+  │  GET /        → web/dist（StaticFiles，同源）
+  │  GET /api/*   → main.py
+  ▼
+FastAPI
+  ├─ /api/analyze → agent.py ──► toolbox.py ──► tools/*.py（子进程）
+  │                     └─────► rag.py / self_rag.py ──► knowledge/ + FAISS(data/rag)
+  ├─ /api/tools /api/history → db.py → SQLite(data/app.db)
+  └─ /api/health
+```
 
 ## 工具说明
 

@@ -18,6 +18,7 @@ from pathlib import Path
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 import agent
 import db
@@ -134,3 +135,9 @@ def analyze(
 def history(limit: int = 20):
     """前端刷新页面后用它把历史拉回来"""
     return {"items": db.recent(limit)}
+
+
+# 生产环境：web/dist 存在时由后端托管前端（同源，不用再配 CORS / 反向代理）
+WEB_DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
+if WEB_DIST.exists():
+    app.mount("/", StaticFiles(directory=str(WEB_DIST), html=True), name="web")

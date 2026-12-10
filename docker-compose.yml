@@ -1,0 +1,38 @@
+services:
+  app:
+    build:
+      context: .
+      args:
+        VITE_API_BASE: ""
+    image: ctf-toolbox:latest
+    ports:
+      - "8000:8000"
+    environment:
+      # 可选：没有 key 也能跑，自动回落到规则
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+      CTF_DB_PATH: /app/data/app.db
+      AGENT_DECISION: ${AGENT_DECISION:-hybrid}
+      AGENT_RAG: ${AGENT_RAG:-basic}
+    volumes:
+      - ctf-data:/app/data
+    # 安全加固：只读根文件系统 + 临时目录 + 去掉 capability
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: 2
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  ctf-data:

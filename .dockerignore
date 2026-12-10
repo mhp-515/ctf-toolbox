@@ -1,0 +1,31 @@
+# 版本控制 / 密钥
+.git
+.gitignore
+.env
+.env.*
+
+# 本地状态与产物
+data/
+samples/
+practice/
+docs/
+vendor/
+wordlists/
+*.db
+*.log
+
+# 前端依赖与构建产物（镜像里重新构建）
+web/node_modules
+web/dist
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
