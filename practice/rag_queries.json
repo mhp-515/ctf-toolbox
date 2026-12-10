@@ -1,0 +1,17 @@
+[
+  {"query": "LSB 隐写怎么解", "relevant": ["06-lsb-像素低位隐写.md", "07-图片隐写常见套路.md"]},
+  {"query": "exe 后面藏了 zip 怎么找", "relevant": ["08-PE-附加数据.md", "05-unpack-压缩包解包.md"]},
+  {"query": "文件类型未知先跑哪个工具", "relevant": ["01-工具选择总则.md", "02-triage-文件类型分流.md"]},
+  {"query": "triage 的输出怎么看", "relevant": ["02-triage-文件类型分流.md"]},
+  {"query": "图片尾部追加了 ZIP 怎么处理", "relevant": ["04-carve-嵌套文件扫描.md", "05-unpack-压缩包解包.md"]},
+  {"query": "flag 有诱饵怎么办", "relevant": ["09-flag识别与误报.md"]},
+  {"query": "strings 什么时候没用", "relevant": ["03-strings-字符串挖掘.md"]},
+  {"query": "模型忽略嵌套文件线索怎么办", "relevant": ["10-常见失败模式.md"]},
+  {"query": "PE 文件 strings 扫不到 flag", "relevant": ["08-PE-附加数据.md"]},
+  {"query": "carve 和 unpack 的分工", "relevant": ["04-carve-嵌套文件扫描.md", "05-unpack-压缩包解包.md"]},
+  {"query": "zip 为什么能在文件中间被找到", "relevant": ["05-unpack-压缩包解包.md"]},
+  {"query": "规则安静停下是什么意思", "relevant": ["10-常见失败模式.md"]},
+  {"query": "PNG tEXt 藏 base64", "relevant": ["07-图片隐写常见套路.md", "03-strings-字符串挖掘.md"]},
+  {"query": "lsb 什么时候跑", "relevant": ["06-lsb-像素低位隐写.md", "01-工具选择总则.md"]},
+  {"query": "重复调用工具会怎样", "relevant": ["10-常见失败模式.md", "01-工具选择总则.md"]}
+]

@@ -98,21 +98,26 @@ def llm_off():
             os.environ["DEEPSEEK_API_KEY"] = key
 
 
-def run_auto(path, use_llm, mode="fc"):
+def run_auto(path, use_llm, mode="fc", rag_mode=None):
     """自动模式跑一遍，返回 (结果字典, 步骤列表)。
 
     规则版固定用 rules；模型版按 mode 切换 fc / hybrid / json。
+    rag_mode：off / basic / self，控制决策时是否检索知识库。
     """
     saved = agent.DECISION_MODE
+    saved_rag = agent.RAG_MODE
     try:
         if not use_llm:
             agent.DECISION_MODE = "rules"
+            agent.RAG_MODE = "off"
             with llm_off():
                 return agent.run_agent(str(path))
         agent.DECISION_MODE = mode
+        agent.RAG_MODE = rag_mode if rag_mode is not None else "off"
         return agent.run_agent(str(path))
     finally:
         agent.DECISION_MODE = saved
+        agent.RAG_MODE = saved_rag
 
 
 def _w(s):
@@ -136,6 +141,40 @@ def pct(values, p):
     values = sorted(values)
     idx = max(0, min(len(values) - 1, int(round(p / 100 * (len(values) - 1)))))
     return values[idx]
+
+
+def compare_modes(cases, modes):
+    """四组调度策略的汇总对照：解出率 / 总步数 / 决策延迟 / RAG 命中。
+
+    modes 形如 [("rules", None), ("fc", None), ("hybrid", None), ("hybrid+self", "self")]
+    """
+    total = len(cases)
+    print(f"\n=== 调度策略对照（{total} 道样本） ===\n")
+    print(f"{'策略':<12} {'解出':<10} {'总步数':<8} {'决策p50':<10} {'决策p95':<10} {'RAG命中'}")
+    print("-" * 60)
+
+    for label, rag_mode in modes:
+        solved = 0
+        steps_total = 0
+        lats = []
+        rag_hits_total = 0
+        use_llm = label != "rules"
+
+        for case in cases:
+            path = ROOT / "samples" / case[0]
+            expect = case[1]
+            res, st = run_auto(path, use_llm=use_llm, mode=label, rag_mode=rag_mode)
+            ok = expect in [f for r in res.values() for f in (r.get("flags") or [])]
+            solved += ok
+            steps_total += len(st)
+            lats.extend(s.get("decide_ms", 0.0) for s in st)
+            rag_hits_total += agent.LAST.get("timing", {}).get("rag_hits", 0)
+
+        rag_cell = str(rag_hits_total) if rag_mode else "—"
+        print(f"{label:<12} {solved}/{total:<7} {steps_total:<8} "
+              f"{pct(lats, 50):<8.0f} {pct(lats, 95):<8.0f} {rag_cell}")
+
+    print("\n（一步 = 一次调度决定，含最后那次\"收工\"；决策延迟只统计模型那步，规则快通道为 0）")
 
 
 def auto_table(cases, mode="fc"):
@@ -202,6 +241,7 @@ def auto_table(cases, mode="fc"):
 def main():
     keep = "--keep" in sys.argv
     auto = "--auto" in sys.argv
+    compare = "--compare" in sys.argv
     mode = "fc"
     if "--mode" in sys.argv:
         i = sys.argv.index("--mode")
@@ -268,6 +308,15 @@ def main():
     for tool, hits in by_tool.items():
         if not any(hits):
             print(f"⚠ 期望由 {tool} 解出的 {len(hits)} 道全都没解出来 —— 缺工具或缺步骤")
+
+    # 四组调度策略汇总对照
+    if compare:
+        compare_modes(cases, [
+            ("rules", None),
+            ("fc", None),
+            ("hybrid", None),
+            ("hybrid+self", "self"),
+        ])
 
     # 自动调度对照：同样的样本，只换"谁决定下一步"
     if auto:
