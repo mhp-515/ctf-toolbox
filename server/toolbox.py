@@ -20,16 +20,29 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = ROOT / "tools"
 
+# 单个工具的输出上限：strings 扫大文件时可能吐几十 MB，不能全塞进内存/前端
+MAX_OUTPUT = 2 * 1024 * 1024
+
 
 def _run(script, args, timeout=60):
-    """跑一个工具，返回 (stdout, stderr, 退出码)"""
+    """跑一个工具，返回 (stdout, stderr, 退出码)。
+
+    超时不再向上抛 500，而是返回退出码 124 + 一句人话，
+    由调用方当成"工具失败"处理。
+    """
     cmd = [sys.executable, str(TOOLS_DIR / script), *args]
-    proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
-    return (
-        proc.stdout.decode("utf-8", "replace"),
-        proc.stderr.decode("utf-8", "replace"),
-        proc.returncode,
-    )
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "", f"错误：工具超时（>{timeout}s）", 124
+
+    out = proc.stdout.decode("utf-8", "replace")
+    err = proc.stderr.decode("utf-8", "replace")
+    if len(out) > MAX_OUTPUT:
+        out = out[:MAX_OUTPUT] + f"\n... [输出截断，原始 {len(out)} 字节]"
+    if len(err) > MAX_OUTPUT:
+        err = err[:MAX_OUTPUT] + "\n... [stderr 截断]"
+    return out, err, proc.returncode
 
 
 # ---------- 输出解析 ----------

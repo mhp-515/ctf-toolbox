@@ -17,6 +17,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 import agent
 import db
@@ -24,6 +25,19 @@ import toolbox
 
 app = FastAPI(title="文件分析工具 API")
 db.init_db()  # 启动时建表 / 补列，重复调用无副作用
+
+# 上传上限：50MB。先按 Content-Length 拦一道，读文件时再兜底
+MAX_UPLOAD = 50 * 1024 * 1024
+
+
+@app.middleware("http")
+async def limit_upload_size(request, call_next):
+    if request.url.path == "/api/analyze":
+        raw = request.headers.get("content-length")
+        # multipart 有边界和表单字段的开销，留 1MB 余量
+        if raw and raw.isdigit() and int(raw) > MAX_UPLOAD + 1024 * 1024:
+            return JSONResponse({"detail": "文件过大（上限 50MB）"}, status_code=413)
+    return await call_next(request)
 
 # 前端跑在 5173，后端跑在 8000 —— 端口不同就叫跨域，不加这个浏览器会拦
 app.add_middleware(
@@ -48,11 +62,12 @@ def list_tools():
 
 
 @app.post("/api/analyze")
-async def analyze(
+def analyze(
     file: UploadFile = File(...),
     tools: str = Form("triage"),
     mode: str = Form("manual"),
 ):
+    # 同步端点：FastAPI 会把它放进线程池，子进程不会阻塞事件循环
     auto = mode == "auto"
 
     if auto:
@@ -66,7 +81,10 @@ async def analyze(
         if unknown:
             raise HTTPException(400, f"不认识的工具：{', '.join(unknown)}")
 
-    data = await file.read()
+    # 多读 1 字节用来判断是否超限，避免把超大文件整个读进内存
+    data = file.file.read(MAX_UPLOAD + 1)
+    if len(data) > MAX_UPLOAD:
+        raise HTTPException(413, "文件超过 50MB 限制")
 
     # 工具只接受文件路径，所以先落到临时文件
     suffix = Path(file.filename or "").suffix or ".bin"
