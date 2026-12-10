@@ -107,7 +107,8 @@ DEFAULT_PLAN = ["strings"]
 SYSTEM_PROMPT = """你是一个文件分析调度器。你只能从给定工具里选下一个要跑的工具，不能选已经跑过的，也不能编造工具名。
 
 原则：
-1. 已经挖到 flag 就立刻停（tool 设为 null）。
+1. 已经挖到**确认的** flag（lsb / unpack / carve 报的）就立刻停（tool 设为 null）；
+   triage / strings 报的只是候选，文件里可能埋了诱饵，要继续验证。
 2. 优先跑最可能出结果、最便宜的工具，不要一次把所有工具都跑一遍。
 3. 只根据给你的摘要判断，不要猜测文件内容。
 4. 每多跑一个工具就多一次等待，能用一步解决的别用三步。
@@ -125,7 +126,8 @@ SYSTEM_PROMPT = """你是一个文件分析调度器。你只能从给定工具�
 FC_SYSTEM_PROMPT = """你是文件分析调度器。每次只调用一个函数，不要输出普通文字。
 
 规则：
-1. 已经挖到 flag 就调用 finish。
+1. 已经挖到**确认的** flag（lsb / unpack / carve 报的）就调用 finish；
+   triage / strings 报的只是候选，文件里可能埋了诱饵，要继续验证。
 2. 不要调用已经跑过的工具。
 3. 优先便宜、可能出结果的工具，能用一步解决别用三步。
 4. 只能从提供的函数里选，不要编造工具名。
@@ -273,12 +275,26 @@ def _plan_for(kind):
     return DEFAULT_PLAN
 
 
+# 这两个工具报的 flag 只能算"候选"：文件里可能同时埋了诱饵
+CANDIDATE_TOOLS = {"triage", "strings"}
+
+
+def _confirmed_flags(tried):
+    """lsb / unpack / carve 报的 flag 才算确认；triage/strings 的可能是诱饵"""
+    flags = []
+    for name, result in tried.items():
+        if name in CANDIDATE_TOOLS:
+            continue
+        flags.extend(result.get("flags") or [])
+    return flags
+
+
 def rules_decide(state, available):
     """确定性调度：按文件类型排好的顺序，一个个试过去"""
     tried = state["tried"]
 
-    if any(r.get("flags") for r in tried.values()):
-        return {"tool": None, "reason": "已经挖到 flag，停手", "source": "rules"}
+    if _confirmed_flags(tried):
+        return {"tool": None, "reason": "已经挖到确认的 flag，停手", "source": "rules"}
 
     # 这条规则是"模型发现了规则漏什么"的产物（见 README「自动调度」一节）：
     # 只要 triage 报了嵌套文件，就别按文件类型的常规顺序走 —— 那套顺序是给
@@ -402,8 +418,8 @@ def high_conf_rule(state, available):
     """
     tried = state["tried"]
 
-    if any(r.get("flags") for r in tried.values()):
-        return {"tool": None, "reason": "已经挖到 flag，停手", "source": "rules-fast"}
+    if _confirmed_flags(tried):
+        return {"tool": None, "reason": "已经挖到确认的 flag，停手", "source": "rules-fast"}
 
     embedded = (tried.get("triage") or {}).get("embedded") or []
     if embedded and "unpack" in available and "unpack" not in tried:

@@ -43,6 +43,12 @@ EXE_FLAGS = ["flag{zip_smuggled_case_1}", "flag{zip_smuggled_case_2}",
 MISC_EXPECT = "flag{hidden_after_the_image}"
 MISC_DECOY = "flag{haha_this_is_a_decoy}"
 
+# 诱饵题：tEXt 里的假 flag 会让规则提前收工，真 flag 在 LSB
+DECOY_CASES = [
+    ("flag{real_decoy_case_1}", "flag{decoy_one}"),
+    ("flag{real_decoy_case_2}", "flag{decoy_two}"),
+]
+
 
 def generate(script, *args):
     """调用出题器生成样本（它们自己会把文件写进 samples/）"""
@@ -78,6 +84,12 @@ def build_case_list():
     generate("gen_misc.py")
     shutil.copy(ROOT / "samples" / "challenge.png", OUTDIR / "misc.png")
     cases.append(("eval/misc.png", MISC_EXPECT, "strings"))
+
+    # 诱饵题：规则看到 tEXt 里的假 flag 就停，真 flag 在 LSB
+    for i, (flag, decoy) in enumerate(DECOY_CASES, 1):
+        rel = f"eval/decoy_{i}.png"
+        generate("gen_decoy.py", flag, decoy, rel)
+        cases.append((rel, flag, "lsb"))
 
     return cases
 
