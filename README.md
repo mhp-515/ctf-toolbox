@@ -152,6 +152,13 @@ docker compose up --build -d
 
 前端在构建阶段打包成静态文件，由 FastAPI **同源托管**；不需要 nginx，也不会有 CORS 问题。
 
+公网演示前在 `.env` 里加一行密码，开启 Basic Auth（不设则不拦）：
+
+```bash
+DEMO_USER=demo
+DEMO_PASSWORD=change-me
+```
+
 ### 镜像里的安全措施
 
 - 多阶段构建：Node 22 编前端 → Python 3.12 运行时

@@ -14,6 +14,9 @@ services:
       CTF_DB_PATH: /app/data/app.db
       AGENT_DECISION: ${AGENT_DECISION:-hybrid}
       AGENT_RAG: ${AGENT_RAG:-basic}
+      # 公网演示建议在 .env 里设置，不设则关闭登录
+      DEMO_USER: ${DEMO_USER:-demo}
+      DEMO_PASSWORD: ${DEMO_PASSWORD:-}
     volumes:
       - ctf-data:/app/data
     # 安全加固：只读根文件系统 + 临时目录 + 去掉 capability

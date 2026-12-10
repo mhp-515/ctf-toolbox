@@ -11,7 +11,9 @@
     POST /api/analyze   上传文件（form-data：file，可选 tools="triage,strings"）
     GET  /api/history   最近的分析记录（?limit=20）
 """
+import base64
 import os
+import secrets
 import tempfile
 from pathlib import Path
 
@@ -29,6 +31,35 @@ db.init_db()  # 启动时建表 / 补列，重复调用无副作用
 
 # 上传上限：50MB。先按 Content-Length 拦一道，读文件时再兜底
 MAX_UPLOAD = 50 * 1024 * 1024
+
+
+# 公网演示时开 Basic Auth：设置 DEMO_PASSWORD 才生效，本地开发不设就不拦
+DEMO_USER = os.environ.get("DEMO_USER", "demo")
+DEMO_PASSWORD = os.environ.get("DEMO_PASSWORD", "")
+
+
+@app.middleware("http")
+async def basic_auth(request, call_next):
+    if not DEMO_PASSWORD:
+        return await call_next(request)
+    if request.url.path == "/api/health":
+        return await call_next(request)
+
+    header = request.headers.get("authorization", "")
+    if header.startswith("Basic "):
+        try:
+            decoded = base64.b64decode(header[6:]).decode("utf-8")
+            user, _, password = decoded.partition(":")
+            if user == DEMO_USER and secrets.compare_digest(password, DEMO_PASSWORD):
+                return await call_next(request)
+        except Exception:
+            pass
+
+    return JSONResponse(
+        {"detail": "需要登录"},
+        status_code=401,
+        headers={"WWW-Authenticate": 'Basic realm="ctf-toolbox"'},
+    )
 
 
 @app.middleware("http")
