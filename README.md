@@ -287,6 +287,12 @@ eval/misc.png    strings  triage,strings flag{haha_this_is_a_decoy} 解出
 python practice/eval.py --auto     # 需要 .env 里有 DEEPSEEK_API_KEY，会花十几次 API 调用
 ```
 
+模型回退**不会静默**：每次回退会把文件类型、已跑工具、回退原因和模型原始输出（截断 1000 字）追加到 `data/logs/agent_failures.jsonl`，超过 2MB 自动轮转。查看最近 10 条：
+
+```bash
+python server/demo_agent.py --failures
+```
+
 ### 第一轮：规则只会"按类型走常规顺序"
 
 （2026-11-11，`deepseek-flash`）

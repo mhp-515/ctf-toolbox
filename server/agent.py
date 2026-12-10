@@ -15,6 +15,7 @@
 
 tool 为 None 表示"可以收工了"。
 """
+import datetime
 import json
 import os
 import re
@@ -60,6 +61,38 @@ RAG_MODE = {"1": "basic", "basic": "basic", "self": "self"}.get(_AGENT_RAG, "off
 
 # 上一次模型调用的原始输出和回退原因（调试用，也用于给用户解释）
 LAST = {"raw": "", "fallback": ""}
+
+# 回退失败的结构化日志：降级可以，但不能静默（CRAKEN 的 decomposer error track 同理）
+FAIL_LOG = Path(__file__).resolve().parent.parent / "data" / "logs" / "agent_failures.jsonl"
+FAIL_LOG_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _log_failure(state, decision, note="model_fallback"):
+    """把回退时的现场写进 JSONL；任何异常都不能影响主流程"""
+    try:
+        FAIL_LOG.parent.mkdir(parents=True, exist_ok=True)
+        if FAIL_LOG.exists() and FAIL_LOG.stat().st_size > FAIL_LOG_MAX_BYTES:
+            FAIL_LOG.replace(FAIL_LOG.with_name(FAIL_LOG.name + ".1"))
+
+        record = {
+            "ts": datetime.datetime.now().isoformat(timespec="seconds"),
+            "mode": DECISION_MODE,
+            "rag": RAG_MODE,
+            "kind": state.get("kind", ""),
+            "tried": summarize(state.get("tried", {})),
+            "fallback": LAST.get("fallback", ""),
+            "model_raw": (LAST.get("raw") or "")[:1000],
+            "decision": {
+                "tool": decision.get("tool"),
+                "reason": decision.get("reason", ""),
+                "source": decision.get("source", ""),
+            },
+            "note": note,
+        }
+        with FAIL_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
 # 按文件类型排的"常规顺序"—— 这就是 docs/调用逻辑.md 里那张决策树的代码版
 PLAN = [
@@ -206,9 +239,17 @@ def llm_decide_fc(state, available, tools_desc):
     call = calls[0]
     function = call.get("function") or {}
     name = function.get("name", "")
-    try:
-        args = json.loads(function.get("arguments") or "{}")
-    except json.JSONDecodeError:
+    # 不同 provider 对 arguments 的返回类型不一致：可能是 JSON 字符串，也可能已经是 dict。
+    # SWE-agent #1430 就踩过这个坑（只处理字符串分支会 NameError）。
+    raw_args = function.get("arguments")
+    if isinstance(raw_args, dict):
+        args = raw_args
+    elif isinstance(raw_args, str) and raw_args.strip():
+        try:
+            args = json.loads(raw_args)
+        except json.JSONDecodeError:
+            args = {}
+    else:
         args = {}
     reason = args.get("reason", "") if isinstance(args, dict) else ""
     LAST["raw"] = json.dumps(call, ensure_ascii=False)
@@ -395,6 +436,7 @@ def decide(state, available, tools_desc):
     decision = rules_decide(state, available)
     if LAST["fallback"]:
         decision["reason"] = f"{decision['reason']}（模型回退：{LAST['fallback']}）"
+        _log_failure(state, decision)
     return decision
 
 
